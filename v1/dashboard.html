@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LLM API Benchmark · {{ meta.model }} · {{ meta.test_time }}</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<style>
+:root {
+  --bg: #faf7f0; --panel: #fffefb; --border: #e6dfd0;
+  --text: #3d3628; --muted: #8c8270; --dim: #b0a590;
+  --amber: #c8882a; --gold: #a0721a; --wheat: #b89460;
+  --green: #5c8a4a; --rose: #c05540; --rust: #b86030;
+  --blue: #5080a0; --mono: 'SF Mono','Fira Code','Cascadia Code',Consolas,monospace;
+  --sans: -apple-system,'PingFang SC','Microsoft YaHei',sans-serif;
+}
+* { box-sizing:border-box; margin:0; padding:0; }
+body {
+  background: linear-gradient(180deg, rgba(200,160,100,.06) 0%, transparent 30%),
+              var(--bg);
+  color:var(--text); font-family:var(--sans); padding:32px 40px 48px; min-height:100vh;
+  line-height:1.6;
+}
+
+/* ── Header ── */
+.report-header {
+  display:flex; justify-content:space-between; align-items:flex-start;
+  padding-bottom:24px; margin-bottom:28px;
+  border-bottom:2px solid var(--border); flex-wrap:wrap; gap:16px;
+}
+.report-header h1 {
+  font-family:var(--mono); font-size:26px; font-weight:400; letter-spacing:-.02em; color:var(--gold);
+}
+.report-header h1 em { font-style:normal; color:var(--amber); }
+.report-header .byline { font-family:var(--mono); font-size:12px; color:var(--muted); margin-top:4px; }
+.report-header .meta {
+  font-family:var(--mono); font-size:11.5px; color:var(--muted); text-align:right; line-height:1.8;
+  background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px 18px;
+}
+.report-header .meta span { color:var(--text); }
+
+/* ── KPI row ── */
+.kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:12px; margin-bottom:28px; }
+.kpi {
+  background:var(--panel); border:1px solid var(--border); border-radius:8px;
+  padding:16px 18px; position:relative; overflow:hidden;
+}
+.kpi::before {
+  content:""; position:absolute; top:0; left:0; right:0; height:2px;
+  background:var(--amber); opacity:.5;
+}
+.kpi .label { font-family:var(--mono); font-size:9.5px; color:var(--muted); letter-spacing:.08em; text-transform:uppercase; }
+.kpi .value { font-family:var(--mono); font-size:24px; font-weight:500; margin-top:6px; color:var(--text); }
+.kpi .sub { font-family:var(--mono); font-size:10.5px; color:var(--muted); margin-top:4px; }
+.kpi.good .value { color:var(--green); }
+.kpi.warn .value { color:var(--amber); }
+.kpi.bad  .value { color:var(--rose); }
+.kpi.info .value { color:var(--blue); }
+
+/* ── Panels ── */
+.grid { display:grid; grid-template-columns:repeat(12,1fr); gap:18px; }
+.card {
+  background:var(--panel); border:1px solid var(--border); border-radius:10px;
+  padding:22px 24px; position:relative;
+}
+.card-hdr { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:6px; }
+.card-hdr h2 { font-size:15px; font-weight:600; color:var(--text); }
+.card-hdr .tag { font-family:var(--mono); font-size:10px; color:var(--dim); letter-spacing:.06em; }
+.card-sub { font-family:var(--mono); font-size:11px; color:var(--muted); margin-bottom:18px; }
+.span-6 { grid-column:span 6; }
+.span-12 { grid-column:span 12; }
+.chart-wrap { position:relative; width:100%; height:260px; }
+
+/* ── Tables ── */
+table { width:100%; border-collapse:collapse; font-family:var(--mono); font-size:11px; }
+thead th {
+  text-align:left; font-weight:600; color:var(--dim); font-size:9.5px;
+  letter-spacing:.05em; text-transform:uppercase; padding:8px 10px;
+  border-bottom:2px solid var(--border);
+}
+thead th.r { text-align:right; }
+tbody td { padding:7px 10px; text-align:left; border-bottom:1px solid var(--border); color:var(--text); }
+tbody td.r { text-align:right; font-variant-numeric:tabular-nums; }
+tbody tr:hover { background:rgba(200,160,100,.08); }
+.badge {
+  display:inline-block; padding:2px 10px; border-radius:10px; font-size:9.5px; font-family:var(--mono);
+}
+.badge.ok { background:rgba(92,138,74,.10); color:var(--green); border:1px solid rgba(92,138,74,.22); }
+.badge.fail { background:rgba(192,85,64,.10); color:var(--rose); border:1px solid rgba(192,85,64,.22); }
+.badge.skip { background:rgba(140,130,112,.08); color:var(--muted); border:1px solid rgba(140,130,112,.18); }
+
+/* ── Detail expand ── */
+.detail-toggle {
+  font-family:var(--mono); font-size:10.5px; color:var(--amber); cursor:pointer;
+  border:none; background:none; padding:4px 0; margin-top:6px;
+}
+.detail-toggle:hover { color:var(--gold); }
+.detail-content { display:none; margin-top:12px; }
+
+/* ── Cmd box ── */
+.cmd-box {
+  background:var(--panel); border:1px solid var(--border); border-radius:6px;
+  padding:10px 16px; font-family:var(--mono); font-size:10.5px; color:var(--dim);
+  overflow-x:auto; white-space:pre-wrap; word-break:break-all; margin-bottom:28px;
+}
+.cmd-box::before { content:"$ "; color:var(--amber); }
+
+/* ── Footer ── */
+footer { margin-top:32px; text-align:center; font-family:var(--mono); font-size:10.5px; color:var(--dim); }
+
+@media (max-width:960px) {
+  .span-6 { grid-column:span 12; }
+  .kpi-grid { grid-template-columns:repeat(2,1fr); }
+  body { padding:16px; }
+}
+</style>
+</head>
+<body>
+
+<div class="report-header">
+  <div>
+    <h1>LLM API <em>Benchmark</em> Report</h1>
+    <div class="byline">{{ meta.test_time }} · 自动生成 · v1</div>
+  </div>
+  <div class="meta">
+    模型 <span>{{ meta.model }}</span><br>
+    端点 <span>{{ meta.url }}</span><br>
+    并发 <span>{{ meta.concurrency }}</span> · 请求 <span>{{ meta.requests }}</span> · 输入 <span>{{ (meta.input_tokens / 1000) | round(1) }}K</span><br>
+    总耗时 <span>{{ meta.total_elapsed }}s</span>
+  </div>
+</div>
+
+<div class="cmd-box">python main.py -u {{ meta.url }} -k $KEY -m {{ meta.model }} -c {{ meta.concurrency }} -n {{ meta.requests }}</div>
+
+<!-- KPI 卡片 -->
+<div class="kpi-grid" id="kpiGrid">
+  <div class="kpi {% if summary.failed == 0 %}good{% else %}bad{% endif %}">
+    <div class="label">通过率</div>
+    <div class="value">{{ summary.passed }}/{{ summary.total }}</div>
+    <div class="sub">{{ summary.pass_rate }}</div>
+  </div>
+</div>
+
+<!-- ── 内容区 ── -->
+<div class="grid">
+
+  <!-- TC-02 并发梯度表 -->
+  <div class="card span-12" id="tc02Table" style="display:none">
+    <div class="card-hdr"><h2>并发梯度明细</h2><div class="tag" id="tc02Tag">CONCURRENCY SWEEP</div></div>
+    <div class="card-sub">8 档并发梯度，每档独立压测 · 输入 {{ (meta.input_tokens / 1000) | round(1) }}K tokens</div>
+    <div style="max-height:420px; overflow-y:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>并发</th><th class="r">请求</th><th class="r">成功</th><th class="r">失败</th><th class="r">TPS</th><th class="r">Decode TPS</th><th class="r">Prefill TPS</th>
+            <th class="r">TTFT avg</th><th class="r">TTFT p50</th><th class="r">TTFT p99</th>
+            <th class="r">TPOT avg</th><th class="r">TPOT p50</th><th class="r">TPOT p99</th>
+            <th class="r">ITL p99</th><th class="r">耗时</th><th class="r">成功率</th>
+          </tr>
+        </thead>
+        <tbody id="tc02Body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 并发梯度图 -->
+  <div class="card span-6" id="chartGrad" style="display:none">
+    <div class="card-hdr"><h2>TPS · 并发梯度</h2><div class="tag">THROUGHPUT</div></div>
+    <div class="chart-wrap"><canvas id="cGradient"></canvas></div>
+  </div>
+
+  <!-- TTFT 分位数 -->
+  <div class="card span-6" id="chartTTFT" style="display:none">
+    <div class="card-hdr"><h2>TTFT · 分位数</h2><div class="tag">FIRST TOKEN LATENCY</div></div>
+    <div class="chart-wrap"><canvas id="cTTFT"></canvas></div>
+  </div>
+
+  <!-- TPOT 分位数 -->
+  <div class="card span-6" id="chartTPOT" style="display:none">
+    <div class="card-hdr"><h2>TPOT · 分位数</h2><div class="tag">TIME PER OUTPUT TOKEN</div></div>
+    <div class="chart-wrap"><canvas id="cTPOT"></canvas></div>
+  </div>
+
+  <!-- IO 扩展性 -->
+  <div class="card span-6" id="chartIO" style="display:none">
+    <div class="card-hdr"><h2>IO 扩展性</h2><div class="tag">TTFT vs INPUT SIZE</div></div>
+    <div class="chart-wrap"><canvas id="cIO"></canvas></div>
+  </div>
+
+  <!-- 上下文窗口 -->
+  <div class="card span-12" id="ctxTable" style="display:none">
+    <div class="card-hdr"><h2>上下文窗口验证</h2><div class="tag" id="ctxTag">CONTEXT WINDOW</div></div>
+    <table>
+      <thead><tr><th>目标</th><th class="r">实际输入</th><th class="r">延迟</th><th>状态</th><th>错误信息</th></tr></thead>
+      <tbody id="ctxBody"></tbody>
+    </table>
+  </div>
+
+  <!-- 数据集评测（动态生成，JS 插入到 .grid 中） -->
+
+  <!-- 汇总表 -->
+  <div class="card span-12">
+    <div class="card-hdr">
+      <h2>测试结果汇总</h2>
+      <div class="tag">{{ summary.total }} 项 · {{ summary.passed }} 通过 · {{ summary.failed }} 失败 · {{ meta.total_elapsed }}s</div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>#</th><th>测试项目</th><th>核心指标</th>
+          <th class="r">请求</th><th class="r">成功</th><th class="r">耗时</th>
+          <th>状态</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for t in tests %}
+        <tr>
+          <td style="color:var(--dim)">{{ loop.index0 + 1 }}</td>
+          <td>{{ t.name }}</td>
+          <td style="font-size:10.5px;color:var(--muted)">{{ _metric_short(t) }}</td>
+          <td class="r">{{ t.total }}</td>
+          <td class="r">{{ t.ok }}</td>
+          <td class="r">{{ t.elapsed }}s</td>
+          <td><span class="badge {% if t.passed %}ok{% else %}fail{% endif %}">{% if t.passed %}✓ PASS{% else %}✗ FAIL{% endif %}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+</div>
+
+<footer>LLM API Benchmark v1 · {{ meta.generated_at }}</footer>
+
+<script>
+// ── Report Data ──
+const R = {{ report_json | safe }};
+
+// ── Chart.js defaults ──
+Chart.defaults.font.family = "'SF Mono','Fira Code',monospace";
+Chart.defaults.font.size = 10.5;
+Chart.defaults.color = '#8c8270';
+const gc = '#e8e0d5', bc = '#e0d8c8';
+const s = (e={}) => ({
+  x:{grid:{color:gc,drawTicks:false},border:{color:bc},ticks:{color:'#8c8270',font:{size:9.5}}},
+  y:{grid:{color:gc,drawTicks:false},border:{color:bc},ticks:{color:'#8c8270',font:{size:9.5}},beginAtZero:true,...e},
+});
+const amberG = (ctx, a=0.7) => { const g=ctx.chart.ctx.createLinearGradient(0,0,0,260); g.addColorStop(0,`rgba(200,136,42,${a})`); g.addColorStop(1,'rgba(200,136,42,0.06)'); return g; };
+const rustG = (ctx) => { const g=ctx.chart.ctx.createLinearGradient(0,0,0,260); g.addColorStop(0,'rgba(184,96,48,0.65)'); g.addColorStop(1,'rgba(184,96,48,0.06)'); return g; };
+
+// ── KPI cards ──
+(function(){
+  const g=document.getElementById('kpiGrid'),m=R.meta;
+  let tps=0,dec=0,ttft50=null,tpot50=null;
+  for(const t of R.tests){
+    if(t.tps>tps)tps=t.tps; if(t.decode_tps>dec)dec=t.decode_tps;
+    if(t.ttft?.p50!=null&&(ttft50==null||t.ttft.p50<ttft50))ttft50=t.ttft.p50;
+    if(t.tpot_ms?.p50!=null&&(tpot50==null||t.tpot_ms.p50<tpot50))tpot50=t.tpot_ms.p50;
+  }
+  const kpis=[
+    ['峰值 TPS',tps>0?tps.toFixed(1):'—','tok/s'],
+    ['TTFT P50',ttft50!=null?ttft50.toFixed(2)+'s':'—','首 token 延迟'],
+    ['TPOT P50',tpot50!=null?tpot50.toFixed(1)+'ms':'—','每 token 延迟'],
+    ['Decode TPS',dec>0?dec.toFixed(1):'—','解码吞吐'],
+  ];
+  for(const [l,v,d] of kpis){
+    const el=document.createElement('div'); el.className='kpi info';
+    el.innerHTML=`<div class="label">${l}</div><div class="value">${v}</div><div class="sub">${d}</div>`;
+    g.appendChild(el);
+  }
+})();
+
+// ── TC-02 并发梯度表 ──
+(function(){
+  const t=R.tests.find(x=>x.name.includes('TC-02'));
+  if(!t||!t._detail||!t._detail.levels)return;
+  const lv=t._detail.levels;
+  document.getElementById('tc02Table').style.display='';
+  document.getElementById('tc02Tag').textContent=`${lv.length} 档 · 最高 TPS ${t._detail.best_tps} (并发 ${t._detail.best_concurrency})`;
+  const b=document.getElementById('tc02Body');
+  for(const l of lv){
+    b.innerHTML+=`<tr>
+      <td>${l.concurrency}</td><td class="r">${l.requests}</td><td class="r">${l.ok}</td><td class="r">${l.fail}</td>
+      <td class="r">${l.tps}</td><td class="r">${l.decode_tps}</td><td class="r">${l.prefill_tps}</td>
+      <td class="r">${l.ttft_avg}s</td><td class="r">${l.ttft_p50}s</td><td class="r">${l.ttft_p99}s</td>
+      <td class="r">${l.tpot_avg_ms}ms</td><td class="r">${l.tpot_p50_ms}ms</td><td class="r">${l.tpot_p99_ms}ms</td>
+      <td class="r">${l.itl_p99_ms}ms</td><td class="r">${l.elapsed}s</td>
+      <td class="r">${l.success_rate}%</td>
+    </tr>`;
+  }
+})();
+
+// ── 并发梯度图 ──
+(function(){
+  const t=R.tests.find(x=>x.name.includes('TC-02'));
+  if(!t||!t._detail?.levels?.length)return;
+  document.getElementById('chartGrad').style.display='';
+  const lv=t._detail.levels;
+  new Chart(document.getElementById('cGradient'),{
+    type:'bar',
+    data:{
+      labels:lv.map(l=>l.concurrency),
+      datasets:[
+        {type:'bar',label:'TPS (tok/s)',data:lv.map(l=>l.tps),yAxisID:'y',
+         backgroundColor:ctx=>amberG(ctx,0.7),borderRadius:3,maxBarThickness:36},
+        {type:'line',label:'Decode TPS',data:lv.map(l=>l.decode_tps),yAxisID:'y1',
+         borderColor:'#c05540',backgroundColor:'transparent',tension:.3,pointRadius:5,pointBackgroundColor:'#c05540',borderWidth:2},
+      ]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      interaction:{mode:'index',intersect:false},
+      plugins:{legend:{position:'top',align:'end',labels:{boxWidth:8,boxHeight:8,padding:16,font:{size:9.5},color:'#9a9284'}}},
+      scales:{
+        ...s(),y:{...s().y,title:{display:true,text:'TPS (tok/s)',color:'#9a9284',font:{size:9.5}}},
+        y1:{position:'right',beginAtZero:true,grid:{drawOnChartArea:false},border:{color:bc},title:{display:true,text:'Decode TPS',color:'#9a9284',font:{size:9.5}}},
+      }
+    }
+  });
+})();
+
+// ── TTFT 分位数图 ──
+(function(){
+  const t=R.tests.find(x=>x.name.includes('TC-02'));
+  if(!t||!t.ttft?.p50)return;
+  document.getElementById('chartTTFT').style.display='';
+  const d=t.ttft;
+  new Chart(document.getElementById('cTTFT'),{
+    type:'bar',
+    data:{labels:['P50','P75','P90','P99'],datasets:[{label:'TTFT (s)',data:[d.p50,d.p75,d.p90,d.p99],backgroundColor:ctx=>amberG(ctx,0.6),borderRadius:3,maxBarThickness:44}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:s({title:{display:true,text:'秒',color:'#9a9284',font:{size:9.5}}})}
+  });
+})();
+
+// ── TPOT 分位数图 ──
+(function(){
+  const t=R.tests.find(x=>x.name.includes('TC-02'));
+  if(!t||!t.tpot_ms?.p50)return;
+  document.getElementById('chartTPOT').style.display='';
+  const d=t.tpot_ms;
+  // 动态提取所有可用百分位（跳过 avg）
+  const keys=Object.keys(d).filter(k=>k!=='avg');
+  const labels=keys.map(k=>k.toUpperCase().replace(/^P/, 'P'));
+  const data=keys.map(k=>d[k]);
+  if(!data.length)return;
+  new Chart(document.getElementById('cTPOT'),{
+    type:'bar',
+    data:{labels:labels,datasets:[{label:'TPOT (ms)',data:data,backgroundColor:ctx=>rustG(ctx),borderRadius:3,maxBarThickness:56}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:s({title:{display:true,text:'ms',color:'#9a9284',font:{size:9.5}}})}
+  });
+})();
+
+// ── IO 扩展性图 ──
+(function(){
+  const t=R.tests.find(x=>x.name.includes('IO混合'));
+  if(!t||!t.requests?.length)return;
+  document.getElementById('chartIO').style.display='';
+  const ok=t.requests.filter(r=>r.ok).sort((a,b)=>a.prompt_tokens-b.prompt_tokens);
+  if(!ok.length)return;
+  const step=Math.max(1,Math.floor(ok.length/30)),pts=[];
+  for(let i=0;i<ok.length;i+=step){
+    const c=ok.slice(i,Math.min(i+step,ok.length));
+    pts.push({x:Math.round(c.reduce((s,r)=>s+r.prompt_tokens,0)/c.length/1000*10)/10,y:Math.round(c.reduce((s,r)=>s+r.ttft,0)/c.length*1000)/1000});
+  }
+  new Chart(document.getElementById('cIO'),{
+    type:'scatter',
+    data:{datasets:[{label:'TTFT vs Input',data:pts,backgroundColor:'rgba(202,122,90,0.5)',borderColor:'#c97a5a',borderWidth:1,pointRadius:5,pointHoverRadius:7,showLine:true,tension:.4,fill:false}]},
+    options:{
+      responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
+      scales:{
+        x:{grid:{color:gc},border:{color:bc},ticks:{color:'#9a9284',font:{size:9.5}},title:{display:true,text:'Input (K tokens)',color:'#9a9284',font:{size:9.5}}},
+        y:{grid:{color:gc},border:{color:bc},ticks:{color:'#9a9284',font:{size:9.5}},title:{display:true,text:'TTFT (s)',color:'#9a9284',font:{size:9.5}}},
+      }
+    }
+  });
+})();
+
+// ── 上下文窗口表 ──
+(function(){
+  const t=R.tests.find(x=>x.name.includes('TC-03'));
+  // Hack: find context data from requests
+  if(!t||!t.requests?.length)return;
+  document.getElementById('ctxTable').style.display='';
+  document.getElementById('ctxTag').textContent=`${t.ok}/${t.total} 通过`;
+  const b=document.getElementById('ctxBody');
+  // The context test result has tier data embedded; reconstruct from requests
+  const cfg=R.meta.context_targets||[128000,256000,512000,1000000];
+  for(let i=0;i<t.requests.length&&i<cfg.length;i++){
+    const r=t.requests[i],target=cfg[cfg.length-1-i]||0;
+    const ok=r.ok,label=target>=1000000?(target/1000000).toFixed(1)+'M':(target/1000)+'K';
+    b.innerHTML+=`<tr>
+      <td>${label} tokens</td><td class="r">${r.prompt_tokens||'—'}</td><td class="r">${r.latency}s</td>
+      <td><span class="badge ${ok?'ok':'fail'}">${ok?'✓ 通过':'✗ 失败'}</span></td>
+      <td style="font-size:10px;color:var(--muted)">${r.error||'—'}</td>
+    </tr>`;
+  }
+})();
+
+// ── 数据集评测（数据驱动）──
+(function(){
+  const grid=document.querySelector('.grid');
+  const kpiGrid=document.getElementById('kpiGrid');
+
+  for(const t of R.tests){
+    const d=t._dataset_detail||t._mmlu_detail;
+    if(!d)continue;
+
+    // KPI tile
+    const kpi=document.createElement('div');
+    kpi.className='kpi '+(d.accuracy>=70?'good':d.accuracy>=50?'warn':'bad');
+    const catCount=Object.keys(d.by_category||{}).length;
+    const sub=catCount>0
+      ? `${d.correct}/${d.total} 正确 · ${catCount} 分类`
+      : `${d.correct}/${d.total} 正确`;
+    kpi.innerHTML=`<div class="label">${d.name||t.name}</div><div class="value">${d.accuracy}%</div><div class="sub">${sub}</div>`;
+    kpiGrid.appendChild(kpi);
+
+    // Card
+    const card=document.createElement('div');
+    card.className='card span-12';
+    const cid='ds_'+d.key||t.name.replace(/\W/g,'_');
+    card.innerHTML=`<div class="card-hdr"><h2>${d.name||t.name} · 分类准确率</h2><div class="tag">${d.total} 题 · ${catCount} 分类 · 整体 ${d.accuracy}%</div></div><div class="chart-wrap" style="height:380px"><canvas id="${cid}"></canvas></div>`;
+    grid.appendChild(card);
+
+    // Chart
+    const cats=Object.entries(d.by_category||{}).sort((a,b)=>b[1].accuracy-a[1].accuracy);
+    if(!cats.length)continue;
+    new Chart(document.getElementById(cid),{
+      type:'bar',
+      data:{
+        labels:cats.map(([n])=>n),
+        datasets:[{label:'准确率 %',data:cats.map(([,v])=>v.accuracy),
+          backgroundColor:ctx=>{const v=ctx.raw;return v>=80?'rgba(92,138,74,0.55)':v>=60?'rgba(184,96,48,0.45)':'rgba(192,85,64,0.45)';},
+          borderRadius:2,maxBarThickness:24}]
+      },
+      options:{
+        indexAxis:'y',responsive:true,maintainAspectRatio:false,
+        plugins:{legend:{display:false},tooltip:{callbacks:{label:ctx=>` ${ctx.raw}% (${cats[ctx.dataIndex][1].correct}/${cats[ctx.dataIndex][1].total})`}}},
+        scales:{
+          x:{grid:{color:gc},border:{color:bc},max:100,ticks:{color:'#9a9284',font:{size:9},callback:v=>v+'%'},title:{display:true,text:'准确率',color:'#9a9284',font:{size:9.5}}},
+          y:{grid:{display:false},border:{color:bc},ticks:{color:'#9a9284',font:{size:9.5}}},
+        }
+      }
+    });
+  }
+})();
+</script>
+
+</body>
+</html>

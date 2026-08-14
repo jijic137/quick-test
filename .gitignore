@@ -10,5 +10,9 @@ test_config.json
 __pycache__/
 *.pyc
 
+# v1
+v1/config.json
+v1/output/
+
 # 其他
 template.xlsx

@@ -120,32 +120,68 @@ def _count_tokens(text: str) -> int:
     return len(text) // 4
 
 
-def _gen_text_for_tokens(target_tokens: int) -> str:
+_RANDOM_PAD = False
+
+def _gen_text_for_tokens(target_tokens: int, random_pad: bool = None) -> str:
+    if random_pad is None:
+        random_pad = _RANDOM_PAD
     """生成恰好约 target_tokens 个 token 的英文文本。
 
-    使用 tiktoken 精确计数，通过重复 _BENCH_BASE_TEXT 并截断到目标 token 数。
-    无 tiktoken 时 fallback 到字符估算。
+    random_pad=True: 随机英文单词拼接，避免机械重复导致模型返回空内容。
+    random_pad=False (默认): 重复 _BENCH_BASE_TEXT，原始实现。
     """
-    if _TIKENC is None:
-        needed_chars = target_tokens * 4
-        repeats = max(1, needed_chars // len(_BENCH_BASE_TEXT) + 1)
-        return (_BENCH_BASE_TEXT * repeats)[:needed_chars]
+    import random
 
-    # 先用重复文本生成足够长的文本
-    base_tokens = len(_TIKENC.encode(_BENCH_BASE_TEXT))
-    repeats = max(1, target_tokens * 2 // base_tokens + 2)
-    raw = _BENCH_BASE_TEXT * repeats
-
-    # 逐步截断到目标 token 数
-    tokens = _TIKENC.encode(raw)
-    if len(tokens) >= target_tokens:
+    if not random_pad:
+        # 原始实现：重复 _BENCH_BASE_TEXT
+        if _TIKENC is None:
+            needed_chars = target_tokens * 4
+            repeats = max(1, needed_chars // len(_BENCH_BASE_TEXT) + 1)
+            return (_BENCH_BASE_TEXT * repeats)[:needed_chars]
+        # 用 tiktoken 精确截断
+        base_tokens = len(_TIKENC.encode(_BENCH_BASE_TEXT))
+        repeats = max(1, target_tokens * 2 // base_tokens + 2)
+        raw = _BENCH_BASE_TEXT * repeats
+        tokens = _TIKENC.encode(raw)
+        if len(tokens) >= target_tokens:
+            return _TIKENC.decode(tokens[:target_tokens])
+        while len(tokens) < target_tokens:
+            raw += _BENCH_BASE_TEXT
+            tokens = _TIKENC.encode(raw)
         return _TIKENC.decode(tokens[:target_tokens])
 
-    # 不够长则继续填充
-    while len(tokens) < target_tokens:
-        raw += _BENCH_BASE_TEXT
-        tokens = _TIKENC.encode(raw)
-    return _TIKENC.decode(tokens[:target_tokens])
+    # random_pad=True: 随机单词拼接
+    random.seed(42)
+    _WORDS = [
+        "the", "be", "to", "of", "and", "a", "in", "that", "have", "it",
+        "for", "not", "on", "with", "he", "as", "you", "do", "at", "this",
+        "but", "his", "by", "from", "they", "we", "say", "her", "she", "or",
+        "an", "will", "my", "one", "all", "would", "there", "their", "what",
+        "so", "up", "out", "if", "about", "who", "get", "which", "go", "me",
+        "when", "make", "can", "like", "time", "no", "just", "him", "know",
+        "take", "people", "into", "year", "your", "good", "some", "could",
+        "them", "see", "other", "than", "then", "now", "look", "only", "come",
+        "its", "over", "think", "also", "back", "after", "use", "two", "how",
+        "our", "work", "first", "well", "way", "even", "new", "want", "because",
+        "any", "these", "give", "day", "most", "us", "is", "are", "was", "were",
+        "been", "has", "had", "did", "does", "doing", "done", "being", "having",
+    ]
+
+    if _TIKENC is None:
+        words = []
+        while len(" ".join(words)) < target_tokens * 4:
+            words.append(random.choice(_WORDS))
+        text = " ".join(words)
+        return text[:target_tokens * 4]
+
+    batch_size = max(50, target_tokens // 10)
+    words = []
+    while len(words) < target_tokens * 2:
+        words.extend(random.choices(_WORDS, k=batch_size))
+        text = " ".join(words)
+        tokens = _TIKENC.encode(text)
+        if len(tokens) >= target_tokens:
+            return _TIKENC.decode(tokens[:target_tokens])
 
 
 def _gen_benchmark_messages(target_input_tokens: int, user_question: str = None):
@@ -478,6 +514,12 @@ def parse_args():
         action="store_true",
         default=False,
         help="使用非流式请求（默认: 流式）。非流式模式下 TTFT/TPOT/ITL 等流式专属指标不可用。",
+    )
+    parser.add_argument(
+        "--random-pad",
+        action="store_true",
+        default=False,
+        help="使用随机英文单词填充请求（默认: 重复 _BENCH_BASE_TEXT）。可减少模型返回空内容的问题。",
     )
     parser.add_argument(
         "--naive-io-tier",
@@ -1124,6 +1166,7 @@ def build_cfg(args) -> dict:
 
     return {
         "stream": not args.no_stream,
+        "random_pad": args.random_pad,
         "_cli_max_output_tokens": args.max_output_tokens,
         "api": {
             "url": args.url,
@@ -4846,7 +4889,18 @@ def _render_tc12_error_js():
       if (r.status === "fail" || r.error) {
         const errMsg = r.error || "未知错误";
         const codeMatch = errMsg.match(/^HTTP\\s+(\\d+)/);
-        const code = codeMatch ? codeMatch[1] : (r.status === "fail" ? "FAIL" : "-");
+        let code = "-";
+        if (codeMatch) {
+          code = codeMatch[1];
+        } else if (errMsg === "请求超时") {
+          code = "TIMEOUT";
+        } else if (errMsg.startsWith("连接失败")) {
+          code = "CONN";
+        } else if (errMsg === "未收到任何 token") {
+          code = "NO_TOKEN";
+        } else if (r.status === "fail") {
+          code = "FAIL";
+        }
         const type = errMsg.substring(0, 80);
         const key = code + "|" + type;
         errMap[key] = (errMap[key] || 0) + 1;
@@ -5463,9 +5517,13 @@ def main():
     print(f"  输入 tokens: {cfg['benchmark'].get('input_tokens', 1000)}")
     print(f"  上下文阈值: {cfg['context_test']['target_tokens']} tokens")
     print(f"  请求模式:   {'流式 (SSE)' if cfg.get('stream', True) else '非流式'}")
+    print(f"  填充模式:   {'随机单词' if cfg.get('random_pad', False) else '重复文本'}")
     if args.probe_context:
         print(f"  上下文模式: 渐进式探测")
     print()
+
+    # ── 设置全局填充模式 ──
+    _RANDOM_PAD = cfg.get("random_pad", False)
 
     # ── 查询模型信息 ──
     api = cfg["api"]
