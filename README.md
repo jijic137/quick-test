@@ -143,8 +143,23 @@ python token_test.py --io-benchmark --naive-io-tier \
 | TC-06 | 限流/超时 | 异常 | `rate_limit` | 高频并发，观察 429 / 超时处理 |
 | TC-07 | 工具调用 | 功能 | `tool_calling` | 验证 function calling 是否可用 |
 | TC-08 | 流式性能 | 性能 | `streaming_benchmark` | 流式请求，测 TTFT / Decode TPS / TPOT / ITL |
-| TC-09 | 缓存命中 | 性能 | `cache_hit` | 重复相同请求，检测前缀缓存命中率 |
+| TC-09 | 缓存命中 | 性能 | `cache_hit_multiturn` | 多会话多轮：会话内串行追加上下文，会话间并发，分别统计请求命中率与 Token 覆盖率 |
 | TC-10 | IO 档位性能 | 性能 | `io_mix_benchmark` / `io_tier_benchmark` / `io_sweep_benchmark` | 分输入输出档位压测，支持混合分布 / 分档位 / 朴素扫描三种模式 |
+
+### TC-09 多会话多轮模式
+
+TC-09 默认使用 `cache_hit_multiturn`：每个会话先完成一条预热请求，随后在该会话内串行追加真实 assistant 输出和新的 user turn；多个会话之间并发。它只使用标准 `messages` 字段，不依赖特定网关的会话请求头。
+
+可在 `test_cases.json` 的 TC-09 参数中调整：
+
+| 参数 | 说明 |
+| --- | --- |
+| `session_count` | 独立会话数量，同时也是潜在的并发会话上限 |
+| `turns_per_session` | 每个会话的验证轮数，不含预热请求 |
+| `concurrency` | 同时执行的会话数；会话内部始终串行 |
+| `warmup_concurrency` | 预热阶段并发会话数，默认 `1`，避免缓存建立阶段产生竞争 |
+
+报告同时展示两种口径：请求命中率（`cached_tokens > 0` 的验证请求比例）和 Token 覆盖率（缓存读取 Token / 验证请求输入 Token）。预热请求不计入验证命中率。
 
 ### TC-10 三种模式
 
@@ -290,7 +305,8 @@ quick-test/
 | `rate_limit` | 限流/超时 |
 | `tool_calling` | 工具调用 |
 | `streaming_benchmark` | 流式性能 |
-| `cache_hit` | 缓存命中 |
+| `cache_hit` | 单次预热 + 并发前缀探针（旧版对照） |
+| `cache_hit_multiturn` | 多会话多轮缓存测试 |
 | `io_tier_benchmark` | TC-10 分档位模式 |
 | `io_mix_benchmark` | TC-10 混合分布模式 |
 | `io_sweep_benchmark` | TC-10 朴素扫描模式 |

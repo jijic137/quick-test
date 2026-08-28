@@ -719,6 +719,38 @@ def resolve_template(text: str, variables: dict) -> str:
 # ---------------------------------------------------------------------------
 # HTTP 请求封装
 # ---------------------------------------------------------------------------
+def _text_from_content(value) -> str:
+    """从 OpenAI content 字符串或文本块列表中提取可继续对话的文本。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+def _extract_assistant_text(body: dict) -> str:
+    """提取非流式 Chat Completions 响应中的 assistant 文本。"""
+    choices = body.get("choices", []) if isinstance(body, dict) else []
+    if not isinstance(choices, list) or not choices:
+        return ""
+    message = choices[0].get("message", {})
+    if not isinstance(message, dict):
+        return ""
+    content = _text_from_content(message.get("content"))
+    if content:
+        return content
+    # 思考模型没有 content 时，保留 reasoning 作为下一轮的上下文兜底。
+    return _text_from_content(message.get("reasoning_content")) or _text_from_content(message.get("reasoning"))
+
+
 def api_request(
     url: str,
     key: str,
@@ -737,6 +769,7 @@ def api_request(
         "error": str | None,
         "latency": float,             # 秒
         "usage": {"prompt": int, "completion": int, "total": int} | None,
+        "response_text": str,         # assistant 文本，用于多轮上下文
       }
     """
     headers = {
@@ -757,6 +790,7 @@ def api_request(
         "error": None,
         "latency": 0.0,
         "usage": None,
+        "response_text": "",
     }
 
     t0 = time.perf_counter()
@@ -773,12 +807,15 @@ def api_request(
 
         if resp.status_code == 200:
             result["ok"] = True
+            result["response_text"] = _extract_assistant_text(body)
             if "usage" in body:
                 u = body["usage"]
+                ptd = u.get("prompt_tokens_details") or u.get("prompt_tokens_detail") or {}
                 result["usage"] = {
                     "prompt": int(u.get("prompt_tokens", 0)),
                     "completion": int(u.get("completion_tokens", 0)),
                     "total": int(u.get("total_tokens", 0)),
+                    "cached": int(ptd.get("cached_tokens", u.get("cached_tokens", u.get("prompt_cache_hit_tokens", 0))) or 0),
                 }
         else:
             err_msg = body.get("error", {})
@@ -812,6 +849,7 @@ def api_request_stream(url: str, key: str, model: str, messages: list,
         "completion_tokens": int,
         "prompt_tokens": int,
         "total_tokens": int,
+        "response_text": str,         # assistant 文本，用于多轮上下文
         "error": str|None,
       }
     """
@@ -833,6 +871,7 @@ def api_request_stream(url: str, key: str, model: str, messages: list,
         "token_times": [],
         "completion_tokens": 0, "prompt_tokens": 0, "total_tokens": 0,
         "cached_tokens": 0,
+        "response_text": "",
         "error": None,
     }
 
@@ -852,6 +891,8 @@ def api_request_stream(url: str, key: str, model: str, messages: list,
         last_token_time = t_start
         completion_count = 0
         _debug_chunks = []        # 兜底触发时打印前几个 chunk 帮助定位
+        content_parts = []
+        reasoning_parts = []
 
         for line in resp.iter_lines(decode_unicode=True):
             if not line or not line.startswith("data: "):
@@ -881,6 +922,12 @@ def api_request_stream(url: str, key: str, model: str, messages: list,
             # 首 token 时间 — 检查 content / reasoning_content / reasoning (思考模型)
             content_val = delta.get("content")
             reasoning_val = delta.get("reasoning_content") or delta.get("reasoning")
+            content_piece = _text_from_content(content_val)
+            reasoning_piece = _text_from_content(reasoning_val)
+            if content_piece:
+                content_parts.append(content_piece)
+            elif reasoning_piece:
+                reasoning_parts.append(reasoning_piece)
             has_ct = (content_val is not None and content_val != "") or (reasoning_val is not None and reasoning_val != "")
             if has_ct:
                 if first_token is None:
@@ -898,9 +945,10 @@ def api_request_stream(url: str, key: str, model: str, messages: list,
                 result["completion_tokens"] = int(u.get("completion_tokens", 0))
                 result["total_tokens"] = int(u.get("total_tokens", 0))
                 ptd = u.get("prompt_tokens_details") or u.get("prompt_tokens_detail") or {}
-                result["cached_tokens"] = int(ptd.get("cached_tokens", 0))
+                result["cached_tokens"] = int(ptd.get("cached_tokens", u.get("cached_tokens", u.get("prompt_cache_hit_tokens", 0))) or 0)
 
         result["total_latency"] = round(time.perf_counter() - t_start, 3)
+        result["response_text"] = "".join(content_parts) or "".join(reasoning_parts)
 
         # usage 兜底恢复
         uc = result.get("completion_tokens", 0)
@@ -977,14 +1025,15 @@ def _api_request_auto(url: str, key: str, model: str, messages: list,
             "ttft": 0.0, "total_latency": lat,
             "token_times": [],
             "completion_tokens": comp, "prompt_tokens": prompt, "total_tokens": total,
-            "cached_tokens": 0, "error": None,
+            "cached_tokens": r.get("usage", {}).get("cached", 0),
+            "response_text": r.get("response_text", ""), "error": None,
         }
     return {
         "ok": False, "status_code": r.get("status_code"),
         "ttft": 0.0, "total_latency": r.get("latency", 0),
         "token_times": [],
         "completion_tokens": 0, "prompt_tokens": 0, "total_tokens": 0,
-        "cached_tokens": 0, "error": r.get("error"),
+        "cached_tokens": 0, "response_text": "", "error": r.get("error"),
     }
 
 
@@ -2309,6 +2358,217 @@ def test_cache_hit(cfg: dict, case: dict) -> dict:
     }
 
 
+def test_cache_hit_multiturn(cfg: dict, case: dict) -> dict:
+    """TC-09 多会话多轮缓存测试。
+
+    每个会话内部严格串行，下一轮使用上一轮真实 assistant 输出；不同会话
+    之间并发。这样既保留了真实上下文增长，又不会把所有请求压到同一条会话
+    或同一个账号上。请求只使用标准 Chat Completions 字段，不依赖平台私有头。
+    """
+    api = cfg["api"]
+    params = case.get("params", {})
+    session_count = max(1, int(params.get("session_count", params.get("sessions", 8)) or 8))
+    turns_per_session = max(1, int(params.get("turns_per_session", params.get("turns", 8)) or 8))
+    max_concurrency = max(1, int(params.get("concurrency", session_count) or session_count))
+    max_concurrency = min(max_concurrency, session_count)
+    warmup_concurrency = max(1, int(params.get("warmup_concurrency", 1) or 1))
+    warmup_concurrency = min(warmup_concurrency, session_count)
+    max_tokens = int(params.get("max_tokens", 50) or 50)
+    target_tokens = int(params.get("system_prompt_tokens", 5000) or 5000)
+    timeout = api.get("timeout", 120)
+
+    system_text = _cache_system_prompt(target_tokens)
+    configured_messages = params.get("messages") or [{"role": "user", "content": "Summarize."}]
+    first_message = configured_messages[0] if isinstance(configured_messages, list) and configured_messages else {}
+    base_user = first_message.get("content", "Summarize.") if isinstance(first_message, dict) else "Summarize."
+    base_user = _text_from_content(base_user) or "Summarize."
+
+    sessions = []
+    for session_index in range(session_count):
+        # 每个会话只在首条 user 中放一次隔离标识；后续轮次不再修改首条内容。
+        first_user = f"{base_user}\n\n[conversation:{session_index}]"
+        sessions.append({
+            "index": session_index,
+            "messages": [
+                {"role": "system", "content": system_text},
+                {"role": "user", "content": first_user},
+            ],
+            "warmup": None,
+        })
+
+    errors = []
+    warmup_started = time.perf_counter()
+
+    def run_warmup(session):
+        result = _api_request_auto(
+            url=api["url"], key=api["key"], model=api["model"],
+            messages=session["messages"], max_tokens=max_tokens, timeout=timeout,
+            stream=cfg.get("stream", True),
+        )
+        return session, result
+
+    warmup_results = []
+    with ThreadPoolExecutor(max_workers=warmup_concurrency) as pool:
+        futures = [pool.submit(run_warmup, session) for session in sessions]
+        for future in as_completed(futures):
+            warmup_results.append(future.result())
+
+    warmup_elapsed = time.perf_counter() - warmup_started
+    active_sessions = []
+    for session, result in sorted(warmup_results, key=lambda item: item[0]["index"]):
+        session["warmup"] = result
+        if result.get("ok") and result.get("response_text", "").strip():
+            session["messages"].append({"role": "assistant", "content": result["response_text"]})
+            active_sessions.append(session)
+        else:
+            errors.append({"stage": "warmup", "session": session["index"], "error": result.get("error") or "无可继续对话的文本"})
+
+    validation_started = time.perf_counter()
+    validation_records = []
+    for turn_index in range(1, turns_per_session + 1):
+        if not active_sessions:
+            break
+
+        def run_turn(session):
+            user_message = {
+                "role": "user",
+                "content": (
+                    f"Continue this conversation. This is turn {turn_index}. "
+                    "Answer concisely and include the turn number in your response."
+                ),
+            }
+            request_messages = list(session["messages"])
+            request_messages.append(user_message)
+            result = _api_request_auto(
+                url=api["url"], key=api["key"], model=api["model"],
+                messages=request_messages, max_tokens=max_tokens, timeout=timeout,
+                stream=cfg.get("stream", True),
+            )
+            return session, request_messages, result
+
+        next_active = []
+        with ThreadPoolExecutor(max_workers=min(max_concurrency, len(active_sessions))) as pool:
+            futures = [pool.submit(run_turn, session) for session in active_sessions]
+            for future in as_completed(futures):
+                session, request_messages, result = future.result()
+                validation_records.append({"session": session["index"], "turn": turn_index, "result": result})
+                if result.get("ok") and result.get("response_text", "").strip():
+                    session["messages"] = request_messages + [{"role": "assistant", "content": result["response_text"]}]
+                    next_active.append(session)
+                else:
+                    errors.append({"stage": f"turn_{turn_index}", "session": session["index"], "error": result.get("error") or "无可继续对话的文本"})
+        active_sessions = next_active
+
+    validation_elapsed = time.perf_counter() - validation_started
+    warmup_ok = sum(1 for session in sessions if session["warmup"] and session["warmup"].get("ok"))
+    expected_validation = warmup_ok * turns_per_session
+    validation_ok_records = [
+        record for record in validation_records
+        if record["result"].get("ok")
+    ]
+
+    def average(values):
+        return round(sum(values) / len(values), 3) if values else 0.0
+
+    warmup_prompt = sum(int(session["warmup"].get("prompt_tokens", 0)) for session in sessions if session["warmup"])
+    warmup_cached = sum(int(session["warmup"].get("cached_tokens", 0)) for session in sessions if session["warmup"])
+    warmup_ttft_values = [session["warmup"].get("ttft", 0) for session in sessions if session["warmup"] and session["warmup"].get("ok")]
+
+    total_prompt = sum(int(record["result"].get("prompt_tokens", 0)) for record in validation_ok_records)
+    total_completion = sum(int(record["result"].get("completion_tokens", 0)) for record in validation_ok_records)
+    total_cached = sum(int(record["result"].get("cached_tokens", 0)) for record in validation_ok_records)
+    ttft_values = [record["result"].get("ttft", 0) for record in validation_ok_records]
+    latency_values = [record["result"].get("total_latency", 0) for record in validation_ok_records]
+    positive_cache_requests = sum(record["result"].get("cached_tokens", 0) > 0 for record in validation_ok_records)
+    cache_hit_rate = round(total_cached / total_prompt * 100, 1) if total_prompt else 0.0
+    request_hit_rate = round(positive_cache_requests / len(validation_ok_records) * 100, 1) if validation_ok_records else 0.0
+    tpm = round((total_prompt + total_completion) / validation_elapsed * 60, 0) if validation_elapsed > 0 else 0
+
+    turn_buckets = {}
+    for record in validation_records:
+        bucket = turn_buckets.setdefault(record["turn"], {"requests": 0, "ok": 0, "cache_hit": 0, "prompt": 0, "cached": 0})
+        bucket["requests"] += 1
+        result = record["result"]
+        if not result.get("ok"):
+            continue
+        bucket["ok"] += 1
+        bucket["prompt"] += int(result.get("prompt_tokens", 0))
+        bucket["cached"] += int(result.get("cached_tokens", 0))
+        bucket["cache_hit"] += int(result.get("cached_tokens", 0) > 0)
+    turn_stats = []
+    for turn_index in sorted(turn_buckets):
+        bucket = turn_buckets[turn_index]
+        turn_stats.append({
+            "turn": turn_index,
+            "requests": bucket["requests"],
+            "ok": bucket["ok"],
+            "cache_hit_requests": bucket["cache_hit"],
+            "request_hit_rate_pct": round(bucket["cache_hit"] / bucket["ok"] * 100, 1) if bucket["ok"] else 0.0,
+            "prompt_tokens": bucket["prompt"],
+            "cached_tokens": bucket["cached"],
+            "cache_token_coverage_pct": round(bucket["cached"] / bucket["prompt"] * 100, 1) if bucket["prompt"] else 0.0,
+        })
+
+    first_turn_ttft = [record["result"].get("ttft", 0) for record in validation_ok_records if record["turn"] == 1]
+    warmup_ttft = average(warmup_ttft_values)
+    first_turn_avg_ttft = average(first_turn_ttft)
+    ttft_reduction = round((warmup_ttft - first_turn_avg_ttft) / warmup_ttft * 100, 1) if warmup_ttft > 0 else 0.0
+    total_elapsed = warmup_elapsed + validation_elapsed
+    reliable = bool(expected_validation) and len(validation_ok_records) / expected_validation >= 0.8
+    passed = (
+        warmup_ok == session_count
+        and len(validation_ok_records) == expected_validation
+        and positive_cache_requests > 0
+    )
+    verdict = (
+        f"多会话多轮：{warmup_ok} 个会话，验证 {len(validation_ok_records)}/{expected_validation}；"
+        f"请求命中率={request_hit_rate}%，Token 覆盖率={cache_hit_rate}%，"
+        f"验证 TPM={tpm:.0f}，首轮 TTFT={first_turn_avg_ttft}s"
+    )
+
+    return {
+        "case_id": case["id"],
+        "passed": passed,
+        "reliable": reliable,
+        "detail": {
+            "mode": "multi_turn",
+            "reliable": reliable,
+            "session_count": session_count,
+            "turns_per_session": turns_per_session,
+            "concurrency": max_concurrency,
+            "warmup_concurrency": warmup_concurrency,
+            "warmup_requests": session_count,
+            "warmup_ok": warmup_ok,
+            "validation_requests": len(validation_records),
+            "total_requests": expected_validation,
+            "ok": len(validation_ok_records),
+            "fail": len(validation_records) - len(validation_ok_records),
+            "elapsed": round(total_elapsed, 2),
+            "warmup_elapsed": round(warmup_elapsed, 2),
+            "validation_elapsed": round(validation_elapsed, 2),
+            "tpm_tokens": f"{tpm:.0f}",
+            "cache_hit_rate_pct": cache_hit_rate,
+            "request_hit_rate_pct": request_hit_rate,
+            "total_cached_tokens": total_cached,
+            "total_prompt_tokens": total_prompt,
+            "warmup": {
+                "ok": warmup_ok,
+                "count": session_count,
+                "ttft": warmup_ttft,
+                "prompt_tokens": warmup_prompt,
+                "cached_tokens": warmup_cached,
+            },
+            "ttft_avg": average(ttft_values),
+            "ttft_first_turn_avg": first_turn_avg_ttft,
+            "ttft_reduction_pct": f"{ttft_reduction}%",
+            "avg_latency": average(latency_values),
+            "turn_stats": turn_stats,
+            "errors": errors[:5],
+            "verdict": verdict,
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # TC-10: 断点保存
 # ---------------------------------------------------------------------------
@@ -3488,7 +3748,8 @@ def write_single_csv(results: list, cases: list, cfg: dict, output_path: Path) -
             elif cid == "TC-09":
                 warmup = detail.get("warmup", {}) or {}
                 actual = (
-                    f"缓存命中率: {detail.get('cache_hit_rate_pct', 'N/A')}%, "
+                    f"Token覆盖率: {detail.get('cache_hit_rate_pct', 'N/A')}%, "
+                    f"请求命中率: {detail.get('request_hit_rate_pct', 'N/A')}%, "
                     f"TPM(缓存): {detail.get('tpm_tokens', 'N/A')} tok/min, "
                     f"TTFT cold={warmup.get('ttft', 'N/A')}s→avg={detail.get('ttft_avg', 'N/A')}s, "
                     f"cached={detail.get('total_cached_tokens', 0)}/{detail.get('total_prompt_tokens', 0)} tokens, "
@@ -3630,7 +3891,7 @@ def write_markdown_report(results, cases, cfg, args, output_path, test_time):
         elif cid == "TC-09":
             w = " ⚠️成功率<50%不可靠" if not d.get("reliable", True) else ""
             wu = d.get("warmup", {}) or {}
-            lines.append(f"命中率{d.get('cache_hit_rate_pct','N/A')}%|TPM{d.get('tpm_tokens','N/A')}tok/min|prompt={d.get('total_prompt_tokens','N/A')}compl={d.get('total_completion_tokens','N/A')}|预热prompt={wu.get('prompt_tokens','N/A')}|TTFT预热={wu.get('ttft','N/A')}s→并发={d.get('ttft_avg','N/A')}s|ok={d.get('ok',0)}fail={d.get('fail',0)}{w}")
+            lines.append(f"Token覆盖率={d.get('cache_hit_rate_pct','N/A')}%|请求命中率={d.get('request_hit_rate_pct','N/A')}%|TPM={d.get('tpm_tokens','N/A')}tok/min|会话={d.get('session_count','N/A')}×{d.get('turns_per_session','N/A')}轮|prompt={d.get('total_prompt_tokens','N/A')}compl={d.get('total_completion_tokens','N/A')}|预热prompt={wu.get('prompt_tokens','N/A')}|TTFT预热={wu.get('ttft','N/A')}s→首轮={d.get('ttft_first_turn_avg','N/A')}s|ok={d.get('ok',0)}fail={d.get('fail',0)}{w}")
             ec = d.get("error_counts", {})
             if ec: lines.append(f"失败:{', '.join(f'{c}×{n}' for c,n in sorted(ec.items(),key=lambda x:-x[1])[:3])}")
             lines.append("")
@@ -4329,7 +4590,7 @@ def _case_metric(cid, d):
     elif cid == "TC-08":
         return f"TTFT avg={d.get('ttft_avg','?')}s · Decode={d.get('decode_tps','?')} tok/s"
     elif cid == "TC-09":
-        return f"命中率 {d.get('cache_hit_rate_pct','?')}% · TPM {d.get('tpm_tokens','?')}"
+        return f"Token {d.get('cache_hit_rate_pct','?')}% · 请求 {d.get('request_hit_rate_pct','?')}% · TPM {d.get('tpm_tokens','?')}"
     elif cid == "TC-10":
         mode = d.get("mode", "")
         if mode == "io_sweep":
@@ -5350,7 +5611,10 @@ def _build_summary_row(results: list, cfg: dict, test_time: str) -> list:
     for r in results:
         if r.get("case_id") == "TC-09" and r.get("detail"):
             d = r["detail"]
-            cache_rate_s = f"{d.get('cache_hit_rate_pct', 'N/A')}%"
+            cache_rate_s = (
+                f"Token {d.get('cache_hit_rate_pct', 'N/A')}% / "
+                f"请求 {d.get('request_hit_rate_pct', 'N/A')}%"
+            )
 
     return [
         cfg["api"].get("model", ""),
@@ -5657,6 +5921,7 @@ def main():
         "tool_calling": test_tool_calling,
         "streaming_benchmark": test_streaming_benchmark,
         "cache_hit": test_cache_hit,
+        "cache_hit_multiturn": test_cache_hit_multiturn,
         "io_sweep_benchmark": test_io_sweep_benchmark,
         "io_tier_benchmark": test_io_tier_benchmark,
         "io_mix_benchmark": test_io_mix_benchmark,
